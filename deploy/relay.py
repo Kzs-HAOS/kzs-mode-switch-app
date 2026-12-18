@@ -18,7 +18,27 @@ LISTEN_PORT = 18123
 TARGET_HOST = "10.0.0.178"
 TARGET_PORT = 8123
 CONF_PATH = "/opt/kzs-hagateway/mqtt.conf"
+SENSORS_CONF = "/opt/kzs-hagateway/sensors.conf"  # LinpTech bindkey (600, 不入库)
 BUF = 65536
+
+# LinpTech HS1BB2 (领普人体传感器3) — 从米家提取的 16 字节 MiBeacon bindkey。
+# 生产部署时放在 sensors.conf {"linptech_bindkey":"...","linptech_macs":[...]}，
+# 不入库。下面函数按需加载，源码中不含密钥。
+LINPTECH_MACS = {"a4c1380a3fb8"}  # 默认要关注的 MAC（无冒号、小写）
+ADV_PATH = "/kzs/ble/adv"
+
+import mibeacon
+import linptech_motion
+
+
+def linptech_bindkey():
+    """Load the MiBeacon bindkey from the local secrets file (never in repo)."""
+    try:
+        with open(SENSORS_CONF) as f:
+            conf = json.load(f)
+        return conf.get("linptech_bindkey", "")
+    except Exception:
+        return ""
 
 # REST entity id -> MQTT state topic key
 AFU_MAP = {
@@ -80,6 +100,38 @@ def publish_afu(path, body):
     return True
 
 
+def publish_ble_adv(body):
+    """Decode a MiBeacon advertisement posted by the App and feed HA via MQTT."""
+    try:
+        obj = json.loads(body.decode("utf-8"))
+    except Exception as e:
+        log.error("adv json: %s", e)
+        return False
+    mac = str(obj.get("mac", "")).replace(":", "").replace("-", "").lower()
+    hexdata = str(obj.get("data", "")).replace(" ", "")
+    if not mac or mac not in LINPTECH_MACS or not hexdata:
+        log.debug("adv ignored mac=%s len=%d", mac, len(hexdata))
+        return False
+    bindkey = linptech_bindkey()
+    if not bindkey:
+        log.warning("linptech bindkey not configured (%s)", SENSORS_CONF)
+        return False
+    try:
+        raw = bytes.fromhex(hexdata)
+    except ValueError:
+        log.error("adv bad hex: %s", hexdata[:64])
+        return False
+    decoded = mibeacon.decode_advertisement(raw, bindkey, mac)
+    if decoded is None:
+        log.debug("adv decode failed (MIC mismatch or no object) mac=%s counter=%s",
+                  mac, obj.get("counter"))
+        return False
+    c = mqtt_client()
+    if c is None:
+        return False
+    return linptech_motion.update(decoded, c)
+
+
 def read_request(conn):
     """Read one HTTP request (headers + body). Return (raw, path, body) or None."""
     buf = b""
@@ -139,6 +191,13 @@ def handle(conn, addr):
         raw, path, body, leftover = req
         if path in AFU_MAP and publish_afu(path, body):
             conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            conn.close()
+            return
+        if path == ADV_PATH:
+            ok = publish_ble_adv(body)
+            status = b"200 OK" if ok else b"202 Accepted"
+            conn.sendall(b"HTTP/1.1 " + status +
+                         b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             conn.close()
             return
         # transparent relay: send the first request then pump both directions

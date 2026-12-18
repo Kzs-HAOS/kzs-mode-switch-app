@@ -3,8 +3,13 @@
 # 依赖: JDK(javac/jarsigner/keytool), tools/android-sdk/{android.jar,r8.jar,aapt2.jar}
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
-ROOT="$(cd "$HERE/../../.." && pwd)"
-SDK="$ROOT/tools/android-sdk"
+# 本仓库为扁平结构, SDK 在 ./tools/android-sdk; 也兼容旧的 yhgw-openwrt 三层布局。
+if [ -d "$HERE/tools/android-sdk" ]; then
+  SDK="$HERE/tools/android-sdk"
+else
+  ROOT="$(cd "$HERE/../../.." && pwd)"
+  SDK="$ROOT/tools/android-sdk"
+fi
 OUT="$HERE/build"
 WORK="$OUT/work"
 

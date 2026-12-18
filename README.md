@@ -17,6 +17,7 @@
 - **开机自启**：`BootReceiver` 监听 `BOOT_COMPLETED`。
 - **HA 上报**：REST `POST /api/states/...`，网络请求全部在后台线程（规避 `NetworkOnMainThreadException`）。
 - **MQTT 桥接**：宿主机 `deploy/relay.py` 把 9 个体脂秤 REST state 转成 MQTT discovery 实体的 state，统一归入 HA 设备「蚂蚁阿福体脂秤」。
+- **领普人体传感器3**：被动捕获 MiBeacon 广播（MAC `A4:C1:38:0A:3F:B8`，model `linp.motion.hs1bb2`），App 透传原始 `0xFE95` Service Data 给 relay，relay 用 bindkey 解密出 motion / 照度 / 电量，生成 HA 设备「领普人体传感器3」（3 个实体）。**切换不碰 WiFi 的设计同样适用于它**。
 
 ## 目录结构
 
@@ -31,11 +32,48 @@
 │   └── Prefs.java                   # 模式/HA 地址/令牌/体脂秤参数持久化
 ├── res/values/                      # 字符串与主题
 └── deploy/                          # 宿主机常驻服务
-    ├── relay.py                     # TCP 中继 + 体脂秤 REST->MQTT 桥
+    ├── relay.py                     # TCP 中继 + 体脂秤 REST->MQTT 桥 + MiBeacon 广播端点
+    ├── mibeacon.py                  # MiBeacon v4/v5 AES-CCM 解密 + Object TLV 解析（可离线自测）
+    ├── linptech_motion.py           # 领普人体传感器3 -> HA MQTT discovery/state
+    ├── sensors.conf.example         # bindkey 配置模板（真实值放现场 sensors.conf，不入库）
     ├── usb-tunnel.sh                # 维持 ADB reverse tcp:18123
     ├── kzs-usb-tunnel.service
     └── kzs-ha-relay.service
 ```
+
+## 领普人体传感器3（linp.motion.hs1bb2）
+
+这是**标准加密 MiBeacon 传感器，不是 BLE Mesh**（米家官方 `xiaomi_ble` 集成明确不支持 Mesh，但支持这类广播设备）。它周期性广播 `0xFE95` Service Data，motion/照度/电量在 AES-CCM 加密的 Object 里，需 16 字节 bindkey 解密。
+
+数据链路：
+
+```
+传感器 BLE 广播 → lephone App 被动扫描 → POST /kzs/ble/adv (USB 隧道)
+    → relay.py 用 bindkey 解密 → MQTT discovery/state → HA 设备「领普人体传感器3」
+```
+
+一次性配置（宿主机）：
+
+```bash
+# 1) 从米家提取 bindkey（在已添加该传感器的手机上，读米家数据目录）：
+#    - shared_prefs/ble_device_prop_cache.*.xml 里该 MAC 的 encryptedToken
+#    - 用米家账号 serviceToken 解密: key=MD5(serviceToken), AES-ECB 解 encryptedToken 取前16字节
+# 2) 写现场配置（600，不入库）：
+cp deploy/sensors.conf.example /opt/kzs-hagateway/sensors.conf
+# 编辑填入 linptech_bindkey（32 位十六进制）
+chmod 600 /opt/kzs-hagateway/sensors.conf
+# 3) 安装依赖并重启 relay
+pip3 install -r deploy/requirements.txt
+systemctl restart kzs-ha-relay
+```
+
+验证解密算法（离线，无需设备）：
+
+```bash
+python3 deploy/mibeacon.py     # 输出 SELFTEST OK
+```
+
+HA 中会出现设备「领普人体传感器3」，含 3 个实体：人体移动（binary_sensor）、照度（lx）、电量（%），MQTT topic `hagateway/linptech_motion/state`。
 
 ## 构建
 

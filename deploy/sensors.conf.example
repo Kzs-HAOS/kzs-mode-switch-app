@@ -1,0 +1,5 @@
+{
+  "_comment": "LinpTech 人体传感器3 的 MiBeacon bindkey。复制到 /opt/kzs-hagateway/sensors.conf 并 chmod 600。",
+  "linptech_bindkey": "<32-hex-char bindkey from Mi Home>",
+  "linptech_macs": ["a4c1380a3fb8"]
+}

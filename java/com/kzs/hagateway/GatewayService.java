@@ -19,6 +19,7 @@ import android.bluetooth.le.ScanResult;
 import android.bluetooth.le.ScanSettings;
 import android.content.Context;
 import android.content.Intent;
+import android.os.ParcelUuid;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -86,6 +87,15 @@ public class GatewayService extends Service {
     private volatile long scaleLastChange = 0L;
     private volatile String scaleLastRaw = "";
     private final Object scaleLock = new Object();
+
+    // ===== LinpTech 人体传感器3 (linp.motion.hs1bb2) 被动 MiBeacon 上报 =====
+    // 广播由 relay.py 用 bindkey 解密; App 只负责把原始 0xFE95 Service Data 透传。
+    private static final String LINPTECH_MAC = "A4:C1:38:0A:3F:B8";
+    private static final UUID MI_SERVICE_UUID =
+            UUID.fromString("0000fe95-0000-1000-8000-00805f9b34fb");
+    private volatile int lastLinpCounter = -1;
+    private volatile long lastLinpReportMs = 0L;
+    private static final long LINP_REPORT_MIN_MS = 800L;  // 同一 counter 最小上报间隔
 
     public static boolean isRunning() {
         return running;
@@ -170,7 +180,7 @@ public class GatewayService extends Service {
                 if (dev == null || dev.getAddress() == null) return;
                 String mac = dev.getAddress();
                 String name = dev.getName() == null ? "" : dev.getName();
-                int rssi = result.getRssi();
+                final int rssi = result.getRssi();
                 String rec = String.format(Locale.US, "%s|%s|%d", mac, name, rssi);
                 seen.put(rec, System.currentTimeMillis());
                 // 只保留最近 10 分钟的观察
@@ -194,6 +204,37 @@ public class GatewayService extends Service {
                     if (scaleGatt == null) {
                         handler.removeCallbacks(scaleConnectRunnable);
                         handler.post(scaleConnectRunnable);
+                    }
+                }
+
+                // 领普人体传感器3: 被动捕获 MiBeacon (0xFE95) 广播并透传给 relay 解密
+                if (LINPTECH_MAC.equalsIgnoreCase(mac) && sr != null) {
+                    Map<ParcelUuid, byte[]> svcData = sr.getServiceData();
+                    if (svcData != null) {
+                        byte[] adv = svcData.get(ParcelUuid.fromString(MI_SERVICE_UUID.toString()));
+                        // Android 可能返回小端 UUID 键, 做一次兜底匹配
+                        if (adv == null) {
+                            for (Map.Entry<ParcelUuid, byte[]> e : svcData.entrySet()) {
+                                String u = e.getKey().getUuid().toString();
+                                if (u.startsWith("0000fe95")) { adv = e.getValue(); break; }
+                            }
+                        }
+                        if (adv != null && adv.length >= 5) {
+                            // Frame Control 小端: bit3=加密, bit4=含MAC
+                            int fc = (adv[0] & 0xFF) | ((adv[1] & 0xFF) << 8);
+                            int counter = adv[4] & 0xFF;
+                            long now = System.currentTimeMillis();
+                            if (counter != lastLinpCounter || now - lastLinpReportMs >= LINP_REPORT_MIN_MS) {
+                                lastLinpCounter = counter;
+                                lastLinpReportMs = now;
+                                final String advHex = hex(adv);
+                                final String advMac = mac;
+                                // 后台线程上报, 不阻塞 BLE 扫描回调(主线程)
+                                new Thread(new Runnable() {
+                                    @Override public void run() { postAdv(advMac, advHex, rssi); }
+                                }).start();
+                            }
+                        }
                     }
                 }
             } catch (Throwable t) {
@@ -643,6 +684,33 @@ public class GatewayService extends Service {
         } catch (Throwable t) {
             Log.e(TAG, "HA post " + entityId + ": " + t);
             return -1;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /** 透传 MiBeacon 原始广播给 relay (由 relay 用 bindkey 解密并上报 HA)。后台线程调用。 */
+    private void postAdv(String mac, String advHex, int rssi) {
+        HttpURLConnection conn = null;
+        try {
+            String host = Prefs.haHost(this);
+            URL url = new URL(host + "/kzs/ble/adv");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(4000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            String body = "{\"mac\":\"" + mac + "\",\"data\":\"" + advHex
+                    + "\",\"rssi\":" + rssi + "}";
+            OutputStream os = conn.getOutputStream();
+            os.write(body.getBytes("UTF-8"));
+            os.flush();
+            os.close();
+            int code = conn.getResponseCode();
+            if (code != 200) Log.w(TAG, "adv post " + mac + " code=" + code);
+        } catch (Throwable t) {
+            Log.e(TAG, "adv post " + mac + ": " + t.getMessage());
         } finally {
             if (conn != null) conn.disconnect();
         }

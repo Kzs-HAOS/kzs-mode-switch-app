@@ -1,0 +1,3 @@
+# relay.py 依赖（宿主机 Python3）
+paho-mqtt>=2.0
+pycryptodomex>=3.19      # mibeacon.py 用 Cryptodome.Cipher AES-CCM 解密 MiBeacon
