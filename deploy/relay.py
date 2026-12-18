@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""TCP relay 127.0.0.1:18123 -> HA 10.0.0.178:8123 with AFU scale REST->MQTT bridge.
+
+The lephone App posts scale data to /api/states/sensor.afu_scale_* over the ADB
+reverse tunnel. Those 9 entities are registered under the MQTT device
+"蚂蚁阿福体脂秤". To feed them, we intercept those POSTs, publish the state to
+MQTT, and return 200 without writing the REST state-only entity. All other
+requests (e.g. sensor.lephone_bt_gateway) are transparently relayed to HA.
+"""
+import json
+import logging
+import os
+import socket
+import threading
+
+LISTEN_HOST = "127.0.0.1"
+LISTEN_PORT = 18123
+TARGET_HOST = "10.0.0.178"
+TARGET_PORT = 8123
+CONF_PATH = "/opt/kzs-hagateway/mqtt.conf"
+BUF = 65536
+
+# REST entity id -> MQTT state topic key
+AFU_MAP = {
+    "/api/states/sensor.afu_scale_weight": "weight",
+    "/api/states/sensor.afu_scale_impedance": "impedance",
+    "/api/states/sensor.afu_scale_bmi": "bmi",
+    "/api/states/sensor.afu_scale_body_fat": "body_fat",
+    "/api/states/sensor.afu_scale_water": "water",
+    "/api/states/sensor.afu_scale_muscle": "muscle",
+    "/api/states/sensor.afu_scale_protein": "protein",
+    "/api/states/sensor.afu_scale_bone": "bone",
+    "/api/states/binary_sensor.afu_scale_measuring": "measuring",
+}
+
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("kzs-ha-relay")
+
+_mqtt = None
+
+
+def mqtt_client():
+    global _mqtt
+    if _mqtt is not None:
+        return _mqtt
+    import paho.mqtt.client as mqtt
+    conf = {}
+    try:
+        with open(CONF_PATH) as f:
+            conf = json.load(f)
+    except Exception as e:
+        log.error("cannot read %s: %s", CONF_PATH, e)
+        return None
+    c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="kzs-ha-relay-afu")
+    c.username_pw_set(conf.get("user", "kzs"), conf.get("password", ""))
+    try:
+        c.connect(conf.get("host", "10.0.0.178"), int(conf.get("port", 1883)), 10)
+        c.loop_start()
+        _mqtt = c
+        log.info("MQTT connected to %s", conf.get("host", "10.0.0.178"))
+    except Exception as e:
+        log.error("MQTT connect failed: %s", e)
+    return _mqtt
+
+
+def publish_afu(path, body):
+    key = AFU_MAP.get(path)
+    if not key:
+        return False
+    try:
+        state = json.loads(body.decode("utf-8")).get("state", "")
+    except Exception:
+        return False
+    c = mqtt_client()
+    if c is None:
+        return False
+    c.publish("hagateway/afu_scale/" + key + "/state", str(state), qos=1)
+    log.info("AFU MQTT %s=%s", key, state)
+    return True
+
+
+def read_request(conn):
+    """Read one HTTP request (headers + body). Return (raw, path, body) or None."""
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = conn.recv(BUF)
+        if not chunk:
+            return None
+        buf += chunk
+        if len(buf) > 1024 * 1024:
+            return None
+    header, rest = buf.split(b"\r\n\r\n", 1)
+    lines = header.split(b"\r\n")
+    try:
+        path = lines[0].decode("latin1").split()[1]
+    except Exception:
+        return None
+    clen = 0
+    for line in lines[1:]:
+        if line.lower().startswith(b"content-length:"):
+            try:
+                clen = int(line.split(b":", 1)[1].strip())
+            except Exception:
+                pass
+    while len(rest) < clen:
+        chunk = conn.recv(BUF)
+        if not chunk:
+            return None
+        rest += chunk
+    body = rest[:clen]
+    leftover = rest[clen:]
+    return header + b"\r\n\r\n" + body, path, body, leftover
+
+
+def pump(src, dst, tag):
+    try:
+        while True:
+            data = src.recv(BUF)
+            if not data:
+                break
+            dst.sendall(data)
+    except Exception as e:
+        log.debug("%s: %s", tag, e)
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except Exception:
+            pass
+
+
+def handle(conn, addr):
+    log.info("connect from %s", addr)
+    try:
+        req = read_request(conn)
+        if req is None:
+            conn.close()
+            return
+        raw, path, body, leftover = req
+        if path in AFU_MAP and publish_afu(path, body):
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            conn.close()
+            return
+        # transparent relay: send the first request then pump both directions
+        up = socket.create_connection((TARGET_HOST, TARGET_PORT), timeout=10)
+        up.sendall(raw + leftover)
+        t1 = threading.Thread(target=pump, args=(conn, up, "phone->ha"), daemon=True)
+        t2 = threading.Thread(target=pump, args=(up, conn, "ha->phone"), daemon=True)
+        t1.start(); t2.start(); t1.join(); t2.join()
+        conn.close(); up.close()
+    except Exception as e:
+        log.error("handle: %s", e)
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def main():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((LISTEN_HOST, LISTEN_PORT))
+    srv.listen(16)
+    log.info("listening on %s:%s -> %s:%s (AFU REST->MQTT bridge)",
+             LISTEN_HOST, LISTEN_PORT, TARGET_HOST, TARGET_PORT)
+    while True:
+        conn, addr = srv.accept()
+        threading.Thread(target=handle, args=(conn, addr), daemon=True).start()
+
+
+if __name__ == "__main__":
+    main()

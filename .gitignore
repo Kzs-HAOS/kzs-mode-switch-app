@@ -1,0 +1,17 @@
+# 构建产物与工作目录
+build/
+*.apk
+
+# 本地签名密钥（build.sh 首次构建自动生成，不入库）
+*.jks
+
+# 构建工具链 jar（体积大，按需自行放置）
+tools/
+
+# 本地临时文件
+*.tmp
+*.bak
+__pycache__/
+*.pyc
+Thumbs.db
+.DS_Store

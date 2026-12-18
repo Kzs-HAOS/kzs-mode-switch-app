@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">多模网关切换</string>
+    <string name="mode_phone">智能手机模式</string>
+    <string name="mode_gateway">多模网关模式</string>
+    <string name="switch_btn">一键切换</string>
+    <string name="status_title">当前状态</string>
+</resources>
