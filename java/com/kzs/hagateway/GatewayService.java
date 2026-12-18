@@ -90,11 +90,13 @@ public class GatewayService extends Service {
 
     // ===== LinpTech 人体传感器3 (linp.motion.hs1bb2) 被动 MiBeacon 上报 =====
     // 广播由 relay.py 用 bindkey 解密; App 只负责把原始 0xFE95 Service Data 透传。
-    private static final String LINPTECH_MAC = "A4:C1:38:0A:3F:B8";
+    private static final String LINPTECH_MAC = "A4:C1:38:0A:3F:B8";  // 仅作参考, 过滤交给 relay
     private static final UUID MI_SERVICE_UUID =
             UUID.fromString("0000fe95-0000-1000-8000-00805f9b34fb");
     private volatile int lastLinpCounter = -1;
     private volatile long lastLinpReportMs = 0L;
+    private volatile long lastLinpLogMs = 0L;
+    private volatile String lastLinpAdvHex = "";
     private static final long LINP_REPORT_MIN_MS = 800L;  // 同一 counter 最小上报间隔
 
     public static boolean isRunning() {
@@ -207,8 +209,12 @@ public class GatewayService extends Service {
                     }
                 }
 
-                // 领普人体传感器3: 被动捕获 MiBeacon (0xFE95) 广播并透传给 relay 解密
-                if (LINPTECH_MAC.equalsIgnoreCase(mac) && sr != null) {
+                // 领普人体传感器3: 被动捕获 MiBeacon (0xFE95) 广播并透传给 relay 解密。
+                // 关键: 小米传感器常用随机/厂商自定义广播地址, 真实 MAC 内嵌在
+                // MiBeacon service data (Frame Control bit4=1) 中。因此不能按广播
+                // 地址 mac 过滤 —— 对所有 FE95 广播透传, 由 relay 用 bindkey MIC
+                // 解密 + 内嵌 MAC 双重校验, 只有目标设备才会被上报, 不会误报。
+                if (sr != null) {
                     Map<ParcelUuid, byte[]> svcData = sr.getServiceData();
                     if (svcData != null) {
                         byte[] adv = svcData.get(ParcelUuid.fromString(MI_SERVICE_UUID.toString()));
@@ -220,15 +226,29 @@ public class GatewayService extends Service {
                             }
                         }
                         if (adv != null && adv.length >= 5) {
-                            // Frame Control 小端: bit3=加密, bit4=含MAC
+                            // Frame Control 小端: bit3=加密, bit4=含MAC, bit7=mesh
                             int fc = (adv[0] & 0xFF) | ((adv[1] & 0xFF) << 8);
+                            boolean encrypted = ((fc >> 3) & 1) != 0;
+                            boolean hasMac = ((fc >> 4) & 1) != 0;
+                            boolean mesh = ((fc >> 7) & 1) != 0;
                             int counter = adv[4] & 0xFF;
                             long now = System.currentTimeMillis();
-                            if (counter != lastLinpCounter || now - lastLinpReportMs >= LINP_REPORT_MIN_MS) {
-                                lastLinpCounter = counter;
+                            final String advHex = hex(adv);
+                            final String advMac = mac;
+                            // 记录每个 FE95 广播(限频), 便于现场诊断; relay 负责最终过滤
+                            if (now - lastLinpLogMs >= 3000L) {
+                                lastLinpLogMs = now;
+                                Log.i(TAG, "MiBeacon adv mac=" + mac + " fc=" + fc
+                                        + " enc=" + encrypted + " hasMac=" + hasMac
+                                        + " mesh=" + mesh + " len=" + adv.length);
+                            }
+                            // 加密帧(含MAC)才透传; 按 advHex 去重避免刷屏, 但 counter 变化时必报
+                            if (encrypted && hasMac && !mesh
+                                    && (!advHex.equals(lastLinpAdvHex)
+                                        || now - lastLinpReportMs >= LINP_REPORT_MIN_MS)) {
+                                lastLinpAdvHex = advHex;
                                 lastLinpReportMs = now;
-                                final String advHex = hex(adv);
-                                final String advMac = mac;
+                                lastLinpCounter = counter;
                                 // 后台线程上报, 不阻塞 BLE 扫描回调(主线程)
                                 new Thread(new Runnable() {
                                     @Override public void run() { postAdv(advMac, advHex, rssi); }

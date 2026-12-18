@@ -109,8 +109,8 @@ def publish_ble_adv(body):
         return False
     mac = str(obj.get("mac", "")).replace(":", "").replace("-", "").lower()
     hexdata = str(obj.get("data", "")).replace(" ", "")
-    if not mac or mac not in LINPTECH_MACS or not hexdata:
-        log.debug("adv ignored mac=%s len=%d", mac, len(hexdata))
+    if not hexdata:
+        log.debug("adv ignored (empty) mac=%s", mac)
         return False
     bindkey = linptech_bindkey()
     if not bindkey:
@@ -121,11 +121,24 @@ def publish_ble_adv(body):
     except ValueError:
         log.error("adv bad hex: %s", hexdata[:64])
         return False
-    decoded = mibeacon.decode_advertisement(raw, bindkey, mac)
+    # 小米传感器常用随机广播地址, 真实设备身份靠 service data 内嵌 MAC + AES-CCM MIC。
+    # 不按广播 mac 过滤: 传 mac 仅作为"无内嵌 MAC"帧的 nonce 兜底; decode 会优先用
+    # 帧内嵌 MAC 并校验 MIC, MIC 不匹配即返回 None(不会误报其它设备)。
+    decoded = mibeacon.decode_advertisement(raw, bindkey, mac or None)
     if decoded is None:
         log.debug("adv decode failed (MIC mismatch or no object) mac=%s counter=%s",
                   mac, obj.get("counter"))
         return False
+    # MIC 校验已通过, 再用产品 ID 与内嵌 MAC 做最终白名单确认。
+    if decoded.get("product_id") != 0x50D4:
+        log.debug("adv product_id=%s not linp hs1bb2, ignored", decoded.get("product_id"))
+        return False
+    inner_mac = decoded.get("xiaomi_mac", "")
+    if inner_mac and inner_mac not in LINPTECH_MACS:
+        log.debug("adv inner_mac=%s not in whitelist, ignored", inner_mac)
+        return False
+    log.info("LinpTech adv OK mac(adv)=%s inner=%s counter=%s decoded=%s",
+             mac, inner_mac, decoded.get("counter"), decoded)
     c = mqtt_client()
     if c is None:
         return False

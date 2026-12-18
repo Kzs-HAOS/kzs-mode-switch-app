@@ -45,11 +45,13 @@
 
 这是**标准加密 MiBeacon 传感器，不是 BLE Mesh**（米家官方 `xiaomi_ble` 集成明确不支持 Mesh，但支持这类广播设备）。它周期性广播 `0xFE95` Service Data，motion/照度/电量在 AES-CCM 加密的 Object 里，需 16 字节 bindkey 解密。
 
+**随机广播地址处理（关键）**：小米传感器常用随机/厂商自定义 BLE 广播地址，真实设备 MAC 内嵌在 MiBeacon service data 中（Frame Control bit4=1）。因此 App **不按广播 MAC 过滤**，而是透传所有加密的 `0xFE95` 广播；relay 端用 bindkey 做 AES-CCM MIC 校验，再从解密结果中取内嵌 MAC + product_id（`0x50D4`）做白名单确认。MIC 不匹配或设备不符的广播直接丢弃，**不会误报**，也无需为每台设备改 App。
+
 数据链路：
 
 ```
-传感器 BLE 广播 → lephone App 被动扫描 → POST /kzs/ble/adv (USB 隧道)
-    → relay.py 用 bindkey 解密 → MQTT discovery/state → HA 设备「领普人体传感器3」
+传感器 BLE 广播(任意地址) → lephone App 透传所有加密 FE95 → POST /kzs/ble/adv (USB 隧道)
+    → relay.py: MIC 解密 + 内嵌 MAC 校验 → MQTT discovery/state → HA 设备「领普人体传感器3」
 ```
 
 一次性配置（宿主机）：
@@ -73,7 +75,12 @@ systemctl restart kzs-ha-relay
 python3 deploy/mibeacon.py     # 输出 SELFTEST OK
 ```
 
-HA 中会出现设备「领普人体传感器3」，含 3 个实体：人体移动（binary_sensor）、照度（lx）、电量（%），MQTT topic `hagateway/linptech_motion/state`。
+HA 中会出现设备「领普人体传感器3」（identifiers `mqtt/linp_hs1bb2_a4c1380a3fb8`，connections `mac/a4:c1:38:0a:3f:b8`），含 3 个实体：人体移动（binary_sensor）、照度（lx）、电量（%），MQTT topic `hagateway/linptech_motion/state`。传感器是**事件驱动**广播（有人移动/周期心跳才发），刚部署后若状态未更新，等待一次触发即可；也可临时 POST 一帧验证链路：
+
+```bash
+# 构造真实 bindkey 的帧注入(离线验证用, 脚本见部署机):
+python3 /path/to/e2e_linptech.py   # 预期 POST 200, relay 日志出现 "LinpTech adv OK"
+```
 
 ## 构建
 

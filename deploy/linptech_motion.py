@@ -48,7 +48,8 @@ def publish_discovery(c):
         uid = DEVICE_ID + "_" + key
         topic = f"{DISCOVERY_PREFIX}/{comp}/{uid}/config"
         payload = {
-            "name": f"{DEVICE_NAME} {name}",
+            # HA 会把 device.name 作为前缀; 这里只放实体名, 避免"设备名 设备名 实体名"重复
+            "name": name,
             "unique_id": uid,
             "state_topic": STATE_TOPIC,
             "value_template": val_tpl,

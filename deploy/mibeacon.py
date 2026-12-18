@@ -77,10 +77,13 @@ def decode_advertisement(service_data, bindkey_hex, src_mac_hex=None):
             return None
         xiaomi_mac = bytes.fromhex(src_mac_hex.replace(":", "").replace("-", ""))
 
-    if src_mac_hex:
-        src = bytes.fromhex(src_mac_hex.replace(":", "").replace("-", ""))
-        if xiaomi_mac != src:
-            return None  # MAC in payload does not match advertiser
+    # 广播地址与帧内嵌 MAC 不一致时(小米随机广播地址), 以 MIC 校验为准,
+    # 不强拒绝。只有无内嵌 MAC 的帧才依赖 src_mac_hex 构造 nonce。
+    if src_mac_hex and not has_mac:
+        try:
+            xiaomi_mac = bytes.fromhex(src_mac_hex.replace(":", "").replace("-", ""))
+        except ValueError:
+            return None
 
     if has_cap:
         if len(d) < i + 1:
@@ -127,6 +130,7 @@ def decode_advertisement(service_data, bindkey_hex, src_mac_hex=None):
         "version": version,
         "encrypted": encrypted,
         "mesh": mesh,
+        "xiaomi_mac": xiaomi_mac.hex(),
         "motion": None,
         "illuminance": None,
         "battery": None,
