@@ -240,10 +240,14 @@ public class GatewayService extends Service {
                                 lastLinpLogMs = now;
                                 Log.i(TAG, "MiBeacon adv mac=" + mac + " fc=" + fc
                                         + " enc=" + encrypted + " hasMac=" + hasMac
-                                        + " mesh=" + mesh + " len=" + adv.length);
+                                        + " mesh=" + mesh + " len=" + adv.length
+                                        + " hex=" + advHex);
                             }
-                            // 加密帧(含MAC)才透传; 按 advHex 去重避免刷屏, 但 counter 变化时必报
-                            if (encrypted && hasMac && !mesh
+                            // 加密帧才透传。注意: 领普 HS1BB2 实测帧 hasMac=false(真实 MAC
+                            // 就是广播地址), 不能只收 hasMac=true, 否则漏抓真实广播。
+                            // relay 对 hasMac=false 帧用广播 MAC 构造 nonce 校验 MIC。
+                            // 按 advHex 去重避免刷屏, 但 counter 变化时必报。
+                            if (encrypted && !mesh
                                     && (!advHex.equals(lastLinpAdvHex)
                                         || now - lastLinpReportMs >= LINP_REPORT_MIN_MS)) {
                                 lastLinpAdvHex = advHex;
